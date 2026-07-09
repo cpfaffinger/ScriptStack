@@ -1,7 +1,7 @@
 {
     "_comment": "Hetzner Cloud Server Provisioning Config. Werte (location, serverType, image) werden zur Laufzeit gegen die API verifiziert.",
 
-    "apiToken": "K6FqyPj6O0xI5bH4Eyh24X7EH7gRN7F8mVeJWfzSUHpWU8txPoabWjYE1dDfLuEn",
+    "apiToken": "#hetzner account api token#",
 
     "_serverName_hint": "Optional %RANDOM% (Default 12 Zeichen) oder %RANDOM:N% fuer eigene Laenge -> wird durch zufaelligen String ersetzt, z.B. cloud-dev-desktop-oadixe398jdrs",
     "serverName": "cloud-dev-desktop-%RANDOM:5%",
@@ -20,7 +20,7 @@
     "_cloudflare_hint": "Optionaler DNS-Eintrag. enable=true + apiToken (scoped Token mit Zone.DNS:Edit) + dnsName -> beim deploy wird ein non-proxied A-Record auf die Server-IPv4 angelegt. DNS-Records nutzen die zone_id (wird automatisch aus dem Zonen-Namen aufgeloest). accountId ist optional und filtert die Zonensuche auf einen Account (empfohlen bei Multi-Account-Tokens). %SERVERNAME% im dnsName -> aufgeloester Server-Name. ttl=1 bedeutet 'auto'.",
     "cloudflare": {
         "enable":    true,
-        "apiToken":  "cfat_5BbwchGVqx0X3PTjT4GPiOKrKrKcmmVrFPQutwwBa6f08739",
+        "apiToken":  "#cloudflare-api-token#",
         "accountId": "0d043be1393b135f0206b19292220013",
         "dnsName":   "%SERVERNAME%.matrix.li",
         "ttl":       1
