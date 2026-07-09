@@ -1,0 +1,530 @@
+#cloud-config
+
+# 1. Zeitzone setzen
+timezone: Europe/Vienna
+
+# 2. Passwort-Authentifizierung global erlauben
+ssh_pwauth: true
+
+# 3. Passwoerter niemals ablaufen lassen
+chpasswd:
+  expire: false
+
+# 4. User anlegen und harte Passwoerter setzen
+users:
+  - default
+  - name: root
+    plain_text_passwd: "ors98rff"
+    lock_passwd: false
+  - name: cp
+    groups: [sudo, users, admin]
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    plain_text_passwd: "ors98rff"
+    lock_passwd: false
+
+# 5. Dateien schreiben (SSH-Config & Setup-Skript)
+write_files:
+  # Hetzners SSH-Blockade ueberschreiben
+  - path: /etc/ssh/sshd_config.d/99-allow-passwords.conf
+    content: |
+      PermitRootLogin yes
+      PasswordAuthentication yes
+
+  # Das eigentliche 64-Bit Setup-Skript anlegen
+  - path: /opt/autodeploy.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Bewusst KEIN 'set -e' - wir handhaben Fehler explizit.
+      # Pipelines schlagen aber durch (sicherer fuer Curl/Pipes):
+      set -o pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      export LC_ALL=C.UTF-8
+      export LANG=C.UTF-8
+
+      TARGET_USER="cp"
+      TARGET_PW="ors98rff"
+      HOME_DIR="/home/$TARGET_USER"
+      LOG_FILE="/var/log/cloud-init-output.log"
+
+      SMTP_URL="smtp://exchange.project42.at:2525"
+      SMTP_USER="smtp_relay_generic_1"
+      SMTP_PASS="x7XkV5jmKShvcEewJh8J"
+      MAIL_FROM="serverdeploy@gleesh.net"
+      MAIL_TO="cp@pulseone.at"
+
+      # --- 1. MAIL-FUNKTION MIT MIME-ATTACHMENT ---
+      apt-get update >/dev/null 2>&1 || true
+      apt-get install -y curl wget gnupg2 apt-transport-https ca-certificates lsb-release >/dev/null 2>&1 || true
+
+      # send_email "Subject" "Body" - haengt automatisch cloud-init-output.log als Attachment an
+      send_email() {
+          local subject="$1"
+          local body="$2"
+          local boundary="MIMEBOUNDARY_$(date +%s)_$$"
+          local tmpfile
+          tmpfile=$(mktemp /tmp/mail.XXXXXX) || return 1
+
+          # Log einlesen und Base64-kodieren (falls vorhanden)
+          local log_b64=""
+          if [ -f "$LOG_FILE" ]; then
+              log_b64=$(base64 "$LOG_FILE" 2>/dev/null || echo "")
+          fi
+
+          # MIME-Mail zusammenbauen (CRLF Zeilenenden fuer SMTP-Konformitaet)
+          {
+              printf 'From: Cloud Desktop Setup <%s>\r\n' "$MAIL_FROM"
+              printf 'To: Christopher Pfaffinger <%s>\r\n' "$MAIL_TO"
+              printf 'Subject: %s\r\n' "$subject"
+              printf 'MIME-Version: 1.0\r\n'
+              printf 'Content-Type: multipart/mixed; boundary="%s"\r\n' "$boundary"
+              printf '\r\n'
+              # Body-Part (Plaintext)
+              printf -- '--%s\r\n' "$boundary"
+              printf 'Content-Type: text/plain; charset=UTF-8\r\n'
+              printf 'Content-Transfer-Encoding: 8bit\r\n'
+              printf '\r\n'
+              printf '%s\r\n' "$body"
+              printf '\r\n'
+              # Attachment-Part (Log) - nur wenn vorhanden
+              if [ -n "$log_b64" ]; then
+                  printf -- '--%s\r\n' "$boundary"
+                  printf 'Content-Type: text/plain; charset=UTF-8; name="cloud-init-output.log"\r\n'
+                  printf 'Content-Transfer-Encoding: base64\r\n'
+                  printf 'Content-Disposition: attachment; filename="cloud-init-output.log"\r\n'
+                  printf '\r\n'
+                  printf '%s\r\n' "$log_b64"
+                  printf '\r\n'
+              fi
+              # Abschluss-Boundary
+              printf -- '--%s--\r\n' "$boundary"
+          } > "$tmpfile"
+
+          curl -s --url "$SMTP_URL" \
+               --ssl-reqd \
+               --mail-from "$MAIL_FROM" \
+               --mail-rcpt "$MAIL_TO" \
+               --user "$SMTP_USER:$SMTP_PASS" \
+               --upload-file "$tmpfile" \
+               --max-time 60 || true
+
+          rm -f "$tmpfile"
+      }
+
+      # --- 2. ERROR-HANDLING ---
+      # die() = harter Abbruch fuer kritische Schritte (apt install, Repo-Setup)
+      # warn() = Logmeldung, weitermachen (unkritische Sachen)
+      die() {
+          local msg="$1"
+          local my_ip
+          my_ip=$(curl -s --max-time 10 https://4.icanhazip.com/ 2>/dev/null || echo "Unbekannt")
+          echo "[FATAL] $msg" >&2
+          local body
+          body=$(printf 'Das Cloud-Init-Setup auf %s ist mit einem FEHLER abgebrochen!\n\nFehlermeldung:\n%s\n\nDas vollstaendige cloud-init-output.log ist als Attachment angehaengt.\nBitte per SSH einloggen (User: root oder cp) zur Analyse.' "$my_ip" "$msg")
+          send_email "Debian 13 Setup FEHLGESCHLAGEN ($my_ip)" "$body"
+          exit 1
+      }
+
+      warn() {
+          echo "[WARN] $1" >&2
+      }
+
+      # Hilfsfunktion: apt-get install mit Fehlerpruefung
+      apt_install() {
+          apt-get install -y --no-install-recommends "$@"
+          local rc=$?
+          if [ $rc -ne 0 ]; then
+              # Retry einmal nach apt-get update
+              warn "apt install fehlgeschlagen (rc=$rc), retry nach apt-get update..."
+              apt-get update || true
+              apt-get install -y --no-install-recommends "$@"
+              rc=$?
+          fi
+          return $rc
+      }
+
+      # --- 3. EXTERNE REPOSITORIES HINZUFUEGEN (Pure 64-Bit) ---
+      install -m 0755 -d /etc/apt/keyrings || die "Konnte /etc/apt/keyrings nicht anlegen"
+
+      # PHP Repository (Ondrej Sury) exklusiv fuer amd64
+      wget -qO - https://packages.sury.org/php/apt.gpg | gpg --dearmor -o /etc/apt/keyrings/sury-php.gpg \
+          || die "Sury PHP GPG Key konnte nicht importiert werden"
+      echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" \
+          > /etc/apt/sources.list.d/sury-php.list
+
+      # Node.js Repository (22 LTS - noetig fuer GitHub Copilot CLI, das Node 22+ verlangt)
+      curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+          || die "NodeSource Repository Setup fehlgeschlagen"
+
+      # Docker Repository
+      curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg \
+          || die "Docker GPG Key konnte nicht importiert werden"
+      chmod a+r /etc/apt/keyrings/docker.gpg
+      DEBIAN_CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+      if ! curl -sL -f "https://download.docker.com/linux/debian/dists/$DEBIAN_CODENAME/Release" > /dev/null; then
+          warn "Docker hat keine Pakete fuer $DEBIAN_CODENAME - falle auf 'bookworm' zurueck"
+          DEBIAN_CODENAME="bookworm"
+      fi
+      echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $DEBIAN_CODENAME stable" \
+          > /etc/apt/sources.list.d/docker.list
+
+      # --- 4. THE MEGA-INSTALL ---
+      apt-get update || die "apt-get update fehlgeschlagen"
+      apt-get -y upgrade || warn "apt-get upgrade hatte Probleme - weiter mit Install"
+
+      # Kritisch: Basis-System + Desktop + XRDP
+      # WICHTIG: xfce4-whiskermenu-plugin und xcape explizit, da
+      # --no-install-recommends sonst die Whisker-Recommendation killt.
+      apt_install \
+          zip unzip bzip2 git build-essential telnet dialog nano screen \
+          rsync net-tools traceroute dnsutils tcpdump lsof \
+          speedtest-cli unattended-upgrades rsyslog sudo cron-apt logrotate \
+          apt-listchanges certbot systemd-timesyncd ufw \
+          qemu-guest-agent xfce4 xfce4-goodies xrdp xorgxrdp xorg xserver-xorg-core \
+          xfce4-terminal thunar mousepad firefox-esr \
+          xfce4-whiskermenu-plugin xcape \
+          || die "Installation des Basis/Desktop-Stacks fehlgeschlagen"
+
+      # Kritisch: PHP 8.5 von Sury
+      apt_install \
+          php8.5-cli php8.5-curl php8.5-mbstring php8.5-xml php8.5-mysql php8.5-zip \
+          || die "PHP 8.5 Installation fehlgeschlagen"
+
+      # Kritisch: Dev-Stack
+      apt_install \
+          python3 python3-pip python3-venv \
+          nodejs mariadb-server \
+          || die "Python/Node/MariaDB Installation fehlgeschlagen"
+
+      # Kritisch: Docker
+      apt_install \
+          docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+          || die "Docker Installation fehlgeschlagen"
+
+      # Unkritisch: Wine + Mail-Tooling - bei Fehler weiter
+      apt_install wine64 || warn "Wine64 Installation fehlgeschlagen - ueberspringe"
+      apt_install postfix libsasl2-modules mailutils debconf-utils \
+          || warn "Postfix/Mail-Tools Installation hatte Probleme"
+
+      # Unkritisch: libfuse2 fuer JetBrains Toolbox (AppImage braucht FUSE 2).
+      # Debian 13 (trixie) nutzt die t64-Variante; mit Fallback auf libfuse2.
+      apt_install libfuse2t64 || apt_install libfuse2 \
+          || warn "libfuse2 Installation fehlgeschlagen - Toolbox braucht ggf. manuell FUSE"
+
+      # Unkritisch: Display-Manager purge
+      apt-get purge -y lightdm gdm3 sddm nodm 2>/dev/null || true
+      apt-get autoremove --purge -y 2>/dev/null || true
+
+      # --- 5. KONFIGURATION (Postfix, Firewall, Kernel, XRDP, XFCE) ---
+
+      # Lokaler Postfix Relay (unkritisch - falls postfix fehlt einfach skippen)
+      if command -v postconf >/dev/null 2>&1; then
+          postconf -e "relayhost = [exchange.project42.at]:2525" || warn "postconf relayhost fehlgeschlagen"
+          postconf -e "smtp_sasl_auth_enable = yes" || true
+          postconf -e "smtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd" || true
+          postconf -e "smtp_sasl_security_options = noanonymous" || true
+          postconf -e "smtp_tls_security_level = may" || true
+          echo "[exchange.project42.at]:2525 smtp_relay_generic_1:x7XkV5jmKShvcEewJh8J" > /etc/postfix/sasl_passwd
+          chmod 600 /etc/postfix/sasl_passwd
+          postmap /etc/postfix/sasl_passwd || warn "postmap fehlgeschlagen"
+          systemctl restart postfix || warn "postfix restart fehlgeschlagen"
+      else
+          warn "postfix nicht installiert - ueberspringe Relay-Setup"
+      fi
+
+      # Firewall
+      ufw allow 22/tcp comment 'SSH' || warn "ufw 22 fehlgeschlagen"
+      ufw allow 3389/tcp comment 'XRDP Cloud Desktop' || warn "ufw 3389 fehlgeschlagen"
+      ufw allow 80/tcp comment 'HTTP Web Traffic' || warn "ufw 80 fehlgeschlagen"
+      ufw allow 443/tcp comment 'HTTPS Web Traffic' || warn "ufw 443 fehlgeschlagen"
+      ufw allow 5000/tcp comment 'Custom Dev Port' || warn "ufw 5000 fehlgeschlagen"
+      ufw --force enable || warn "ufw enable fehlgeschlagen"
+
+      # Kernel & Extreme CPU Tuning (Unsafe but Fast)
+      {
+          echo "vm.swappiness=10"
+          echo "fs.file-max=524288"
+          echo "fs.inotify.max_user_watches=524288"
+      } >> /etc/sysctl.conf
+      sysctl -p || warn "sysctl -p hatte Probleme"
+
+      if ! grep -q "mitigations=off" /etc/default/grub; then
+          sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="/GRUB_CMDLINE_LINUX_DEFAULT="mitigations=off apparmor=0 security="" audit=0 /' /etc/default/grub \
+              || warn "GRUB sed fehlgeschlagen"
+          update-grub || warn "update-grub fehlgeschlagen"
+      fi
+
+      # XRDP & Headless X11
+      echo "allowed_users=anybody" > /etc/X11/Xwrapper.config
+      adduser xrdp ssl-cert 2>/dev/null || true
+
+      SED_FILE="/etc/xrdp/xrdp.ini"
+      if [ -f "$SED_FILE" ]; then
+          sed -i 's/tcp_nodelay=false/tcp_nodelay=true/g' "$SED_FILE" || true
+          sed -i 's/tcp_keepalive=false/tcp_keepalive=true/g' "$SED_FILE" || true
+
+          # --- Snappiness-Tuning (Balanced) ---
+          # WICHTIG: KEIN grosser tcp_send_buffer. Ein 4MB-Sendepuffer fuehrt zu
+          # Bufferbloat: beim Resize stauen sich alle Bitmap-Zwischenframes in der
+          # TCP-Queue und werden veraltet nacheinander abgespielt. Ohne (bzw. mit
+          # OS-Default) gibt es Backpressure -> der Encoder ueberspringt Zwischen-
+          # stufen und springt zum aktuellen Bild. Falls eine fruehere Version den
+          # Wert gesetzt hat, hier wieder entfernen.
+          sed -i '/^tcp_send_buffer_bytes=/d' "$SED_FILE" || true
+
+          # bitmap_cache + bitmap_compression: weniger Re-Transfer wiederkehrender
+          # Kacheln. max_bpp/use_compression robust setzen (anlegen falls fehlt).
+          for kv in "bitmap_cache=true" "bitmap_compression=true" "use_compression=yes" "max_bpp=24"; do
+              key="${kv%=*}"
+              val="${kv#*=}"
+              if grep -q "^#\?$key=" "$SED_FILE"; then
+                  sed -i "s/^#\?$key=.*/$key=$val/g" "$SED_FILE" || true
+              else
+                  sed -i "/\[[gG]lobals\]/a $key=$val" "$SED_FILE" || true
+              fi
+          done
+
+          sed -i 's/^ls_bg_color=.*/ls_bg_color=1e1e1e/g' "$SED_FILE" || true
+          sed -i 's/^ls_top_window_bg_color=.*/ls_top_window_bg_color=2b2b2b/g' "$SED_FILE" || true
+          sed -i 's/^ls_logo_filename=.*/ls_logo_filename=/g' "$SED_FILE" || true
+          sed -i 's/^ls_title=.*/ls_title=Cloud Dev Desktop/g' "$SED_FILE" || true
+
+          # XRDP Full Dark Mode Palette (Inputs, Dropdowns, Buttons)
+          for color in "white=333333" "black=ffffff" "grey=404040" "dark_grey=1a1a1a" "light_grey=5c5c5c"; do
+              key="${color%=*}"
+              val="${color#*=}"
+              sed -i "s/^#\?$key=.*/$key=$val/g" "$SED_FILE" || true
+              if ! grep -q "^$key=" "$SED_FILE"; then
+                  sed -i "/\[[gG]lobals\]/a $key=$val" "$SED_FILE" || true
+              fi
+          done
+      else
+          warn "$SED_FILE nicht gefunden - XRDP-Theming uebersprungen"
+      fi
+
+      mkdir -p /etc/polkit-1/rules.d/
+      cat <<'EOF' > /etc/polkit-1/rules.d/45-allow-colord.rules
+      polkit.addRule(function(action, subject) {
+          if ((action.id == "org.freedesktop.color-manager.create-device" ||
+               action.id == "org.freedesktop.color-manager.create-profile" ||
+               action.id == "org.freedesktop.color-manager.delete-device" ||
+               action.id == "org.freedesktop.color-manager.delete-profile" ||
+               action.id == "org.freedesktop.color-manager.modify-device" ||
+               action.id == "org.freedesktop.color-manager.modify-profile") &&
+              subject.isInGroup("sudo")) {
+              return polkit.Result.YES;
+          }
+      });
+      EOF
+
+      # Firefox Autoscroll
+      mkdir -p /etc/firefox-esr/syspref.d/
+      echo 'pref("general.autoScroll", true);' > /etc/firefox-esr/syspref.d/99-autoscroll.js
+
+      # XFCE Profile (Dark Mode, No Compositing, Windows Key)
+      XFCE_CONFIG_DIR="$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml"
+      mkdir -p "$XFCE_CONFIG_DIR"
+
+      cat <<'EOF' > "$XFCE_CONFIG_DIR/xfwm4.xml"
+      <?xml version="1.0" encoding="UTF-8"?><channel name="xfwm4" version="1.0"><properties type="empty"><property name="general" type="empty"><property name="use_compositing" type="bool" value="false"/><property name="box_move" type="bool" value="true"/><property name="box_resize" type="bool" value="true"/></property></properties></channel>
+      EOF
+      cat <<'EOF' > "$XFCE_CONFIG_DIR/xfce4-desktop.xml"
+      <?xml version="1.0" encoding="UTF-8"?><channel name="xfce4-desktop" version="1.0"><properties type="empty"><property name="desktop-icons" type="empty"><property name="style" type="int" value="0"/></property><property name="backdrop" type="empty"><property name="screen0" type="empty"><property name="monitor0" type="empty"><property name="image-style" type="int" value="0"/><property name="color-style" type="int" value="0"/><property name="rgba1" type="array"><value type="double" value="0.12"/><value type="double" value="0.14"/><value type="double" value="0.16"/><value type="double" value="1.00"/></property></property></property></property></properties></channel>
+      EOF
+      cat <<'EOF' > "$XFCE_CONFIG_DIR/xfce4-power-manager.xml"
+      <?xml version="1.0" encoding="UTF-8"?><channel name="xfce4-power-manager" version="1.0"><properties type="empty"><property name="xfce4-power-manager" type="empty"><property name="blank-on-ac" type="int" value="0"/><property name="dpms-on-ac" type="bool" value="false"/><property name="lock-screen-suspend-comment" type="bool" value="false"/></property></properties></channel>
+      EOF
+      cat <<'EOF' > "$XFCE_CONFIG_DIR/xfce4-keyboard-shortcuts.xml"
+      <?xml version="1.0" encoding="UTF-8"?>
+      <channel name="xfce4-keyboard-shortcuts" version="1.0">
+        <property name="commands" type="empty">
+          <property name="custom" type="empty">
+            <property name="override" type="bool" value="true"/>
+            <!-- KEINE direkte Super_L-Bindung hier! Sonst feuert beim Super-Tap
+                 sowohl diese Bindung ALS AUCH xcape (Super_L->Alt+F1) auf dieselbe
+                 Toggle-Aktion: Menu oeffnet und schliesst sofort wieder.
+                 Super_L wird ausschliesslich von xcape auf Alt+F1 gemappt. -->
+            <property name="&lt;Alt&gt;F1" type="string" value="xfce4-popup-whiskermenu"/>
+          </property>
+        </property>
+      </channel>
+      EOF
+
+      chown -R "$TARGET_USER:$TARGET_USER" "$HOME_DIR/.config" || warn "chown .config fehlgeschlagen"
+      echo "startxfce4" > "$HOME_DIR/.xsession"
+      chmod +x "$HOME_DIR/.xsession"
+      chown "$TARGET_USER:$TARGET_USER" "$HOME_DIR/.xsession" || true
+
+      # --- xcape Autostart fuer Super-Key Tap-to-Open-Menu ---
+      # Strategie: xcape sendet Alt+F1 wenn Super_L allein gedrueckt&losgelassen wird.
+      # Alt+F1 ist im XML oben ebenfalls auf Whisker gemappt. Super+Kombi bleibt
+      # dadurch als Modifier voll funktionsfaehig.
+      #
+      # WICHTIG: Wir verpacken den xcape-Aufruf in ein Wrapper-Script, weil
+      # .desktop-Parser die Anfuehrungszeichen und die Pipe '|' in der
+      # Exec-Zeile zerlegen wuerden ("Super_L=Alt_L|F1" wird sonst zu drei
+      # Tokens). Ueber das Wrapper-Script kommt das Mapping unveraendert an.
+      WRAPPER_DIR="$HOME_DIR/.local/bin"
+      mkdir -p "$WRAPPER_DIR"
+      cat <<'EOF' > "$WRAPPER_DIR/xcape-superkey.sh"
+      #!/bin/sh
+      # Wartet kurz bis die X-Session vollstaendig steht, dann startet xcape.
+      sleep 3
+      exec /usr/bin/xcape -e 'Super_L=Alt_L|F1'
+      EOF
+      chmod +x "$WRAPPER_DIR/xcape-superkey.sh"
+
+      # --- Panel-Firstrun: applicationsmenu durch whiskermenu ersetzen ---
+      # Debian/XFCE-Default-Panel hat plugin-1 = applicationsmenu (Klassik-Menu).
+      # Da unser xfce4-keyboard-shortcuts.xml den Whisker-Popup-Befehl mappt,
+      # muss das Plugin auch tatsaechlich whiskermenu sein - sonst geht der
+      # D-Bus-Call ins Leere. Wir tauschen das beim ERSTEN XFCE-Start des Users
+      # automatisch, und nur dann (Marker-Datei verhindert spaetere Eingriffe,
+      # falls der User selbst umkonfiguriert).
+      cat <<'EOF' > "$WRAPPER_DIR/panel-firstrun.sh"
+      #!/bin/sh
+      # Marker damit dieser Fix nur einmal greift.
+      MARKER="$HOME/.config/.panel-whisker-applied"
+      [ -f "$MARKER" ] && exit 0
+
+      # xfce4-panel und xfconfd brauchen einen Moment nach Session-Start.
+      # Wir warten bis xfconf-query antwortet (max ~30s).
+      i=0
+      while [ $i -lt 30 ]; do
+          if xfconf-query -c xfce4-panel -p /plugins/plugin-1 >/dev/null 2>&1; then
+              break
+          fi
+          sleep 1
+          i=$((i+1))
+      done
+
+      # Aktuelles Plugin-1 lesen; nur tauschen wenn es noch das alte Menu ist.
+      current=$(xfconf-query -c xfce4-panel -p /plugins/plugin-1 2>/dev/null || echo "")
+      if [ "$current" = "applicationsmenu" ]; then
+          xfconf-query -c xfce4-panel -p /plugins/plugin-1 -s whiskermenu
+          # Panel reloaden damit das neue Plugin aktiv wird
+          xfce4-panel -r >/dev/null 2>&1 &
+          # Marker erst hier setzen - so versucht es bei Login N+1 erneut,
+          # falls xfconfd dieses Mal noch nicht antwortbereit war.
+          touch "$MARKER"
+      elif [ -n "$current" ] && [ "$current" != "applicationsmenu" ]; then
+          # User oder Update hat das Layout schon geaendert - nichts mehr zu tun.
+          touch "$MARKER"
+      fi
+      # Wenn $current leer ist (xfconfd antwortet nicht), KEINEN Marker setzen
+      # -> naechster Login versucht es nochmal.
+      EOF
+      chmod +x "$WRAPPER_DIR/panel-firstrun.sh"
+
+      AUTOSTART_DIR="$HOME_DIR/.config/autostart"
+      mkdir -p "$AUTOSTART_DIR"
+      cat <<EOF > "$AUTOSTART_DIR/xcape.desktop"
+      [Desktop Entry]
+      Type=Application
+      Name=xcape Super Key Daemon
+      Comment=Maps Super_L tap to Alt+F1 (opens Whisker Menu)
+      Exec=$WRAPPER_DIR/xcape-superkey.sh
+      Terminal=false
+      X-GNOME-Autostart-enabled=true
+      StartupNotify=false
+      NoDisplay=true
+      EOF
+
+      cat <<EOF > "$AUTOSTART_DIR/panel-firstrun.desktop"
+      [Desktop Entry]
+      Type=Application
+      Name=Panel Firstrun Whisker Setup
+      Comment=Replaces applicationsmenu with whiskermenu on first XFCE start
+      Exec=$WRAPPER_DIR/panel-firstrun.sh
+      Terminal=false
+      X-GNOME-Autostart-enabled=true
+      StartupNotify=false
+      NoDisplay=true
+      EOF
+      chown -R "$TARGET_USER:$TARGET_USER" "$AUTOSTART_DIR" "$WRAPPER_DIR" || warn "chown autostart/wrapper fehlgeschlagen"
+
+      systemctl enable qemu-guest-agent xrdp mariadb docker 2>/dev/null || warn "systemctl enable hatte Probleme"
+      systemctl restart qemu-guest-agent xrdp 2>/dev/null || warn "systemctl restart hatte Probleme"
+
+      # --- 6. DOCKER & GIT ---
+      usermod -aG docker "$TARGET_USER" || warn "usermod docker fehlgeschlagen"
+      sudo -u "$TARGET_USER" git config --global user.name "Christopher Pfaffinger" || true
+      sudo -u "$TARGET_USER" git config --global user.email "cp@pulseone.at" || true
+      sudo -u "$TARGET_USER" git config --global --add safe.directory '*' || true
+
+      # --- 6b. AI CODING CLIs (systemweit via npm -g) ---
+      # Alle drei sind npm-Pakete; npm liegt durch nodejs (NodeSource 22) bereit.
+      # Unkritisch: bei Netzfehler weiter, damit das Setup nicht abbricht.
+      if command -v npm >/dev/null 2>&1; then
+          npm install -g @anthropic-ai/claude-code || warn "Claude Code CLI Installation fehlgeschlagen"
+          npm install -g @google/gemini-cli       || warn "Gemini CLI Installation fehlgeschlagen"
+          npm install -g @github/copilot          || warn "GitHub Copilot CLI Installation fehlgeschlagen"
+      else
+          warn "npm nicht gefunden - AI-CLI-Installation uebersprungen"
+      fi
+
+      # --- 6c. JETBRAINS TOOLBOX (tgz in cp-Home, entpackt, chowned) ---
+      # Wir laden nur herunter und entpacken; die eigentliche Installation
+      # macht der User spaeter manuell durch Start von ./jetbrains-toolbox.
+      # data.services.jetbrains.com liefert per 302-Redirect das aktuelle
+      # Linux-x86_64-Tarball (Produktcode TBA = Toolbox App).
+      TB_DEST="$HOME_DIR/jetbrains-toolbox"
+      mkdir -p "$TB_DEST"
+      if curl -fL --max-time 180 -o /tmp/jetbrains-toolbox.tar.gz \
+          "https://data.services.jetbrains.com/products/download?code=TBA&platform=linux"; then
+          # --strip-components=1: Inhalt des versionierten Unterordners direkt nach $TB_DEST
+          tar -xzf /tmp/jetbrains-toolbox.tar.gz -C "$TB_DEST" --strip-components=1 \
+              || warn "JetBrains Toolbox entpacken fehlgeschlagen"
+          rm -f /tmp/jetbrains-toolbox.tar.gz
+          chown -R "$TARGET_USER:$TARGET_USER" "$TB_DEST" || warn "chown JetBrains Toolbox fehlgeschlagen"
+      else
+          warn "JetBrains Toolbox Download fehlgeschlagen"
+      fi
+
+      # --- 7. SUCCESS EMAIL & REBOOT ---
+      MY_IP=$(curl -s --max-time 10 https://4.icanhazip.com/ 2>/dev/null || echo "Unbekannt")
+
+      SUCCESS_BODY="Hallo Christopher,
+
+      Dein Cloud Dev Desktop ('Unsafe but Fast' 64-Bit Edition) wurde von Hetzner Cloud-Init erfolgreich provisioniert!
+
+      Zugangsdaten:
+      - RDP & SSH IP: $MY_IP
+      - DNS-Name (Cloudflare): __CLOUDFLARE_DNS__
+      - User: cp (oder root)
+      - Passwort: ors98rff
+
+      Verbindung (via IP):
+      - SSH:   ssh cp@$MY_IP
+      - PuTTY: putty.exe -ssh root@$MY_IP
+      - RDP:   mstsc /v:$MY_IP
+      - SSH (DNS):   ssh cp@__CLOUDFLARE_DNS__
+      - PuTTY (DNS): putty.exe -ssh root@__CLOUDFLARE_DNS__
+      - RDP (DNS):   mstsc /v:__CLOUDFLARE_DNS__
+
+      Features & QoL Tweaks:
+      - XRDP Full Dark Mode (Inputs, Selectors, Buttons).
+      - Hetzner SSH-Lockdown umgangen (Passwort & Root Login aktiv).
+      - Ports 22, 3389, 80, 443, 5000 sind in UFW geoeffnet.
+      - Windows-Taste oeffnet Whisker-Menu (via xcape) & mittlere Maustaste scrollt im Firefox.
+      - PHP 8.5, Docker, Node.js 22, Python, Wine (64-Bit), Git, XFCE.
+      - AI Coding CLIs systemweit: claude (Claude Code), gemini, copilot.
+      - JetBrains Toolbox liegt entpackt in /home/cp/jetbrains-toolbox - einfach ./jetbrains-toolbox starten (libfuse2 ist bereits installiert).
+      - Postfix Relay (exchange.project42.at) laeuft lokal.
+      - CPU-Mitigations deaktiviert.
+
+      Das vollstaendige cloud-init-output.log ist als Attachment angehaengt.
+
+      Der Server rebootet nun automatisch und ist in ca. 30 Sekunden erreichbar.
+
+      Happy Coding!"
+
+      send_email "Server Setup ERFOLGREICH ($MY_IP)" "$SUCCESS_BODY"
+
+      shutdown -r now "Cloud-Init Complete Reboot"
+
+# 6. SSH neustarten und Skript ausfuehren
+runcmd:
+  - systemctl restart ssh || systemctl restart sshd
+  - bash /opt/autodeploy.sh
